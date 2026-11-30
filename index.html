@@ -1395,6 +1395,15 @@ db.enablePersistence().catch((err) => {
   console.warn('Firestore offline persistence not enabled:', err.code);
 });
 const cloudDocRef = db.collection('budgetApp').doc(SECRET_ID);
+/* PHASE 1 "smaller writes": the two biggest, rarely-changing parts of the
+   state (the month archive and the parsed salary slips) now live in their own
+   small documents under budgetApp/<SECRET_ID>/parts/. The main document only
+   holds the live month, so a normal "add expense" save sends a few KB instead
+   of the whole history. If Firestore rules don't allow the subcollection yet,
+   splitStorage flips to false and the app silently keeps the old
+   single-document behaviour. */
+const partsCol = cloudDocRef.collection('parts');
+let splitStorage = true;
 
 function showCloudError(err){
   console.error('Cloud sync error:', err);
@@ -1579,7 +1588,7 @@ function defaultAppState(){
    first (cached) value turns out to be stale, the *second* callback -
    the confirmed copy from the server - arrives a moment later and quietly
    patches in whatever changed, then the listener stops. */
-function snapshotToState(snap){
+function snapshotToState(snap, parts){
   const data = snap.data();
   return {
     period: data.period,
@@ -1589,8 +1598,8 @@ function snapshotToState(snap){
     loans: data.loans || [],
     txExpenses: data.txExpenses || [],
     txIncome: data.txIncome || [],
-    sheetData: data.sheetData || [],
-    salarySlips: data.salarySlips || [],
+    sheetData: parts.sheetData,
+    salarySlips: parts.salarySlips,
     /* Hierarchy timestamp - see saveAppState()/applyRemoteState() below.
        Old docs saved before this existed won't have it; treat those as 0
        (oldest possible) so they never block a real save from landing. */
@@ -1598,14 +1607,71 @@ function snapshotToState(snap){
   };
 }
 
+/* Reads one parts document. Cache-first unless serverOnly, so startup stays
+   instant on a device that has loaded the budget before. */
+async function getPartDoc(name, serverOnly){
+  const ref = partsCol.doc(name);
+  if(!serverOnly){
+    try{ const c = await ref.get({source:'cache'}); if(c.exists) return c; }catch(e){ /* not cached yet */ }
+  }
+  return ref.get(serverOnly ? {source:'server'} : undefined);
+}
+
+/* Returns {sheetData, salarySlips}. For each part: use its parts document if
+   it exists; otherwise fall back to the legacy field inside the main document
+   (that is how existing data is picked up) and, if that legacy field has
+   content, copy it into the parts document once (migration). The legacy
+   fields are deliberately left in the main document as a backup. */
+async function loadParts(mainData, serverOnly){
+  const legacy = {
+    sheetData: Array.isArray(mainData.sheetData) ? mainData.sheetData : [],
+    salarySlips: Array.isArray(mainData.salarySlips) ? mainData.salarySlips : []
+  };
+  if(!splitStorage) return legacy;
+  try{
+    const [aSnap, sSnap] = await Promise.all([ getPartDoc('archive', serverOnly), getPartDoc('salarySlips', serverOnly) ]);
+    const out = {};
+    const toMigrate = {};
+    [['archive','sheetData',aSnap],['salarySlips','salarySlips',sSnap]].forEach(([docName, field, snap])=>{
+      if(snap.exists){
+        out[field] = snap.data()[field] || [];
+      } else {
+        out[field] = legacy[field];
+        if(legacy[field].length) toMigrate[docName] = {[field]: legacy[field], savedAt: Date.now()};
+      }
+    });
+    const names = Object.keys(toMigrate);
+    if(names.length){
+      const b = db.batch();
+      names.forEach(n=> b.set(partsCol.doc(n), toMigrate[n]));
+      b.commit().then(()=>console.info('Migrated to parts docs:', names))
+        .catch((err)=>{
+          console.warn('Parts migration failed, staying on single-document storage:', err && err.code);
+          if(err && err.code === 'permission-denied') splitStorage = false;
+        });
+    }
+    return out;
+  }catch(err){
+    if(err && err.code === 'permission-denied'){
+      console.warn('Firestore rules do not allow budgetApp/<id>/parts yet - using single-document storage.');
+      splitStorage = false;
+      return legacy;
+    }
+    throw err;
+  }
+}
+
 function loadAppState(){
   return new Promise((resolve, reject) => {
     let resolved = false;
+    let firstLoad = null;
     const unsubscribe = cloudDocRef.onSnapshot((snap) => {
       if(!snap.exists){
         if(resolved) return;
         const seed = defaultAppState();
-        cloudDocRef.set(seed).catch(reject);
+        const mainSeed = {...seed};
+        if(splitStorage){ delete mainSeed.sheetData; delete mainSeed.salarySlips; }
+        cloudDocRef.set(mainSeed).catch(reject);
         resolved = true;
         resolve(seed);
         unsubscribe();
@@ -1613,16 +1679,18 @@ function loadAppState(){
       }
       if(!resolved){
         resolved = true;
-        resolve(snapshotToState(snap));
         // Already the real (non-cached) copy - no follow-up needed.
         if(!snap.metadata.fromCache) unsubscribe();
+        firstLoad = loadParts(snap.data(), false).then((parts)=>{ resolve(snapshotToState(snap, parts)); }).catch(reject);
         return;
       }
-      // This is the follow-up, server-confirmed callback after an initial
-      // cached read. Silently bring the app up to date, then stop - this
-      // is a one-time catch-up, not an ongoing live subscription.
-      applyRemoteState(snapshotToState(snap));
+      // Follow-up, server-confirmed callback after an initial cached read:
+      // fetch the parts from the server too, then quietly catch up.
       unsubscribe();
+      Promise.resolve(firstLoad)
+        .then(()=> loadParts(snap.data(), true))
+        .then((parts)=> applyRemoteState(snapshotToState(snap, parts)))
+        .catch((e)=> console.warn('Catch-up from server failed:', e));
     }, (err) => {
       if(!resolved){ resolved = true; reject(err); }
     });
@@ -1651,6 +1719,10 @@ function applyRemoteState(state){
     return;
   }
   lastSavedAt = state.savedAt || lastSavedAt;
+  if(splitStorage){
+    archiveWrittenJson = JSON.stringify(state.sheetData || []);
+    slipsWrittenJson = JSON.stringify(state.salarySlips || []);
+  }
   // Step 3 fix: a freshly-synced/refreshed state always describes the live
   // month. If this fires while PAST_EDIT_MODE is on (e.g. pull-to-refresh
   // mid-edit of an archived month), the lines below would overwrite the
@@ -1684,6 +1756,7 @@ function applyRemoteState(state){
 
 let saveAppStateTimer = null;
 let archiveWrittenJson = null; // JSON of the archive as last successfully written by this device
+let slipsWrittenJson = null;   // same, for the salary slips
 let saveDirty = false; // true whenever there's a change not yet written to Firestore
 
 /* Does the actual write. Stamps the payload with savedAt so this becomes
@@ -1716,15 +1789,60 @@ function performSave(){
   const archiveJson = JSON.stringify(sheetData);
   const archiveChanged = archiveJson !== archiveWrittenJson;
   const payload = { ...appState, savedAt };
-  if(archiveChanged) payload.sheetData = sheetData; else delete payload.sheetData;
   updateSaveIndicator('saving');
   const sentIds = sheetData.map(s=>s.id);
-  cloudDocRef.set(payload, {merge:true})
+  const t0 = performance.now();
+
+  if(!splitStorage){
+    // Legacy single-document mode (also the fallback if rules block parts).
+    if(archiveChanged) payload.sheetData = sheetData; else delete payload.sheetData;
+    cloudDocRef.set(payload, {merge:true})
+      .then(()=>{
+        if(archiveChanged){ knownArchiveIds = new Set(sentIds); archiveWrittenJson = archiveJson; }
+        updateSaveIndicator('saved');
+      })
+      .catch((err)=>{ updateSaveIndicator('error'); showCloudError(err); });
+    return;
+  }
+
+  // Split mode: main doc = live month only; archive + slips only when changed.
+  const slipsJson = JSON.stringify(appState.salarySlips || []);
+  const slipsChanged = slipsJson !== slipsWrittenJson;
+  delete payload.sheetData;
+  delete payload.salarySlips;
+  let write;
+  if(archiveChanged || slipsChanged){
+    // One atomic batch, so e.g. a month rollover can never land in the main
+    // doc without its archive entry (or vice versa).
+    const b = db.batch();
+    b.set(cloudDocRef, payload, {merge:true});
+    if(archiveChanged) b.set(partsCol.doc('archive'), { sheetData, savedAt });
+    if(slipsChanged) b.set(partsCol.doc('salarySlips'), { salarySlips: appState.salarySlips || [], savedAt });
+    write = b.commit();
+  } else {
+    write = cloudDocRef.set(payload, {merge:true});
+  }
+  console.debug('[save]', { mainKB: +(JSON.stringify(payload).length/1024).toFixed(1), archiveChanged, slipsChanged });
+  write
     .then(()=>{
+      console.debug('[save] confirmed in', Math.round(performance.now()-t0), 'ms');
       if(archiveChanged){ knownArchiveIds = new Set(sentIds); archiveWrittenJson = archiveJson; }
+      if(slipsChanged){ slipsWrittenJson = slipsJson; }
       updateSaveIndicator('saved');
     })
-    .catch((err)=>{ updateSaveIndicator('error'); showCloudError(err); });
+    .catch((err)=>{
+      if(err && err.code === 'permission-denied' && (archiveChanged || slipsChanged)){
+        // Rules don't cover the parts docs: nothing was written (batch is
+        // atomic). Fall back to single-document mode and retry right away.
+        console.warn('Parts write denied - falling back to single-document storage.');
+        splitStorage = false;
+        archiveWrittenJson = null;
+        saveDirty = true;
+        saveAppState();
+        return;
+      }
+      updateSaveIndicator('error'); showCloudError(err);
+    });
 }
 
 function saveAppState(){
@@ -1911,6 +2029,10 @@ let appState = await loadAppState();
    ignored instead of silently overwriting something newer - see
    applyRemoteState() and performSave() below. */
 let lastSavedAt = appState.savedAt || 0;
+if(splitStorage){
+  archiveWrittenJson = JSON.stringify(appState.sheetData || []);
+  slipsWrittenJson = JSON.stringify(appState.salarySlips || []);
+}
 
 /* Archive safety net: remembers which archived month ids this device has
    seen come from (or go to) Firestore. performSave() refuses to write if the
@@ -2151,6 +2273,25 @@ function syncPastEditIntoSheetData(){
   saveAppState(); // persists {...appState, sheetData} - appState.* fields are untouched live-month data
 }
 
+/* Optional, run by hand from the browser console AFTER you've used the app on
+   the new storage for a while and checked nothing is missing:
+       await cleanupLegacyBudgetFields()
+   It removes the old (now unused) copies of the archive and salary slips from
+   the main document so it loads faster. It refuses to run unless both parts
+   documents exist and are non-empty where the legacy copy was. */
+window.cleanupLegacyBudgetFields = async function(){
+  const main = await cloudDocRef.get({source:'server'});
+  const m = main.data() || {};
+  const [a, sl] = await Promise.all([ partsCol.doc('archive').get({source:'server'}), partsCol.doc('salarySlips').get({source:'server'}) ]);
+  const aLen = a.exists ? (a.data().sheetData||[]).length : -1;
+  const sLen = sl.exists ? (sl.data().salarySlips||[]).length : -1;
+  const legacyA = (m.sheetData||[]).length, legacySl = (m.salarySlips||[]).length;
+  if(legacyA && aLen < legacyA) throw new Error('Archive parts doc has '+aLen+' months vs '+legacyA+' in the main doc - not deleting.');
+  if(legacySl && sLen < legacySl) throw new Error('Salary slips parts doc has '+sLen+' vs '+legacySl+' in the main doc - not deleting.');
+  await cloudDocRef.update({ sheetData: firebase.firestore.FieldValue.delete(), salarySlips: firebase.firestore.FieldValue.delete() });
+  return 'Removed legacy fields. Archive months: '+aLen+', salary slips: '+sLen;
+};
+
 /* ---------------- pull-to-refresh: reload straight from Firestore ---------------- */
 async function refreshFromCloud(){
   if(TEST_MODE) return; // sandbox never touches the cloud
@@ -2158,7 +2299,8 @@ async function refreshFromCloud(){
   // local cache on purpose, unlike the cache-first loadAppState() above.
   const snap = await cloudDocRef.get({source: 'server'});
   if(!snap.exists) return;
-  applyRemoteState(snapshotToState(snap));
+  const parts = await loadParts(snap.data(), true);
+  applyRemoteState(snapshotToState(snap, parts));
 }
 
 /* ---------------- helpers ---------------- */
