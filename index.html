@@ -1148,7 +1148,7 @@
 
 <div class="modal-overlay" id="add-item-overlay">
   <div class="modal glass">
-    <h3>Add item</h3>
+    <h3 id="add-item-title">Add item</h3>
     <div class="type-toggle" id="add-item-type">
       <button type="button" class="type-btn active" data-type="expense">Expense</button>
       <button type="button" class="type-btn" data-type="income">Income</button>
@@ -2980,7 +2980,49 @@ let refreshCategoryOptions;
     overlay.classList.remove('open');
     document.getElementById('add-item-desc').value = '';
     amtField.value = '';
+    // undo the Not Casa wording (see openFromNotCasa below)
+    document.getElementById('add-item-title').textContent = 'Add item';
+    document.getElementById('add-item-save').textContent = 'Add item';
+    ncPending = null;
   }
+
+  /* ---- Not Casa hand-off ----
+     Opens this same Add item box, pre-filled from an expense sent over by
+     Not Casa. Nothing is saved until you press the confirm button. */
+  let ncPending = null;
+  const NC_KEY_DONE = 'ncImportedIds';
+  const NC_KEY_CAT  = 'ncLastCategory';
+  function ncDoneIds(){ try{ return JSON.parse(localStorage.getItem(NC_KEY_DONE)||'[]'); }catch(e){ return []; } }
+  window.openFromNotCasa = function(p){
+    if(ncDoneIds().includes(p.id) &&
+       !confirm('You already added "' + p.desc + '" from Not Casa. Add it again?')) return;
+    ncPending = p;
+    // always an expense, never income
+    typeToggle.querySelectorAll('.type-btn').forEach(b=>b.classList.toggle('active', b.dataset.type==='expense'));
+    currentType = 'expense';
+    refreshCategoryOptions();
+    const names = [...catSelect.options].map(o=>o.value);
+    let cat = ''; try{ cat = localStorage.getItem(NC_KEY_CAT)||''; }catch(e){}
+    if(!names.includes(cat)) cat = names.includes('Apartment') ? 'Apartment' : (names.includes('Other') ? 'Other' : names[0]);
+    catSelect.value = cat;
+    document.getElementById('add-item-desc').value = p.desc;
+    amtField.value = p.amt;
+    dateInput.value = p.date || todayISO();
+    document.getElementById('add-item-title').textContent = 'Add from Not Casa?';
+    document.getElementById('add-item-save').textContent = 'Yes, add it';
+    overlay.classList.add('open');
+  };
+  // runs just before the normal save handler (registered in capture phase)
+  document.getElementById('add-item-save').addEventListener('click', ()=>{
+    if(!ncPending) return;
+    const amt = parseFloat(amtField.value);
+    if(isNaN(amt) || amt===0) return;          // normal handler will also refuse
+    try{
+      const ids = ncDoneIds(); ids.push(ncPending.id);
+      localStorage.setItem(NC_KEY_DONE, JSON.stringify(ids.slice(-500)));
+      localStorage.setItem(NC_KEY_CAT, catSelect.value);
+    }catch(e){}
+  }, true);
 
   document.getElementById('summary-add-btn').addEventListener('click', openModal);
   document.getElementById('summary-add-btn-mobile').addEventListener('click', openModal);
@@ -5733,6 +5775,29 @@ ${buildGuideBody(s, fmtILS, 'one')}
 })();
 
 document.getElementById('cloud-loading').style.display = 'none';
+
+/* ---- Not Casa hand-off: read #nc=... from the URL ---- */
+(function(){
+  let raw = null, hadHash = false;
+  try{ raw = new URLSearchParams(location.hash.slice(1)).get('nc'); hadHash = raw !== null; }catch(e){}
+  // backup route: Not Casa also leaves the expense in localStorage (same site)
+  try{
+    const stash = localStorage.getItem('notcasa.tobudget');
+    if(stash !== null){ localStorage.removeItem('notcasa.tobudget'); if(raw === null) raw = stash; }
+  }catch(e){}
+  if(hadHash){ try{ history.replaceState(null, '', location.pathname + location.search); }catch(e){} }
+  if(raw === null) return;
+  try{
+    const p = JSON.parse(raw);
+    if(!p || !p.id || !(p.amt > 0) || Date.now() - (p.ts||0) > 36e5){
+      alert('That Not Casa link has expired or was empty. Tap the button in Not Casa again.');
+      return;
+    }
+    p.desc = String(p.desc || 'Untitled').slice(0, 120);
+    p.amt = Math.round(p.amt * 100) / 100;
+    window.openFromNotCasa(p);
+  }catch(e){ console.error('Not Casa hand-off failed', e); }
+})();
 
 } /* end boot() */
 
