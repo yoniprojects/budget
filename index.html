@@ -5898,7 +5898,7 @@ function parsePaySlipPages(pages){
     });
   }
   /* Your workplace's slips are password protected; this is the usual password. */
-  const SLIP_PASSWORD = '3494';
+  const SLIP_PASSWORDS = ['3494'];
 
   /* Reads positioned text straight from pdf.js's drawing instructions. The new slips need this because
      pdf.js's normal text reader silently skips some of their numbers (net pay, deduction amounts...). */
@@ -5933,13 +5933,17 @@ function parsePaySlipPages(pages){
     await loadScriptOnce(PDFJS_SRC);
     window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER;
     const buf = await file.arrayBuffer();
-    let pdf;
-    try{
-      pdf = await window.pdfjsLib.getDocument({data:new Uint8Array(buf), password:SLIP_PASSWORD}).promise;
-    }catch(err){
-      if(err && err.name === 'PasswordException') throw new Error("Couldn't unlock this PDF with the usual password. If your workplace changed it, tell me and I'll update it.");
-      throw err;
+    let pdf = null, lastErr = null;
+    for(const pw of SLIP_PASSWORDS){
+      try{
+        pdf = await window.pdfjsLib.getDocument({data:new Uint8Array(buf.slice(0)), password:pw}).promise;
+        break;
+      }catch(err){
+        lastErr = err;
+        if(!(err && err.name === 'PasswordException')) throw err;
+      }
     }
+    if(!pdf) throw new Error("Couldn't unlock this PDF with the usual password. If your workplace changed it, tell me and I'll update it.");
     const pages = [];
     for(let p=1; p<=pdf.numPages; p++){
       const page = await pdf.getPage(p);
@@ -6187,4 +6191,5 @@ boot().catch(showCloudError);
 </nav>
 
 </body>
+</html>
 </html>
