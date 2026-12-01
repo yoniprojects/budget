@@ -5271,12 +5271,177 @@ testModeDateInput.addEventListener('change', ()=>{
    never the ID number, address or bank details printed on the slip. */
 (function setUpSalary(){
 
+/* ===== New-format pay slip parser (Michpal-style slip, 2026+) =====
+   Input: pages = array of pages, each an array of {x, y, s} (from the drawing instructions, see above).
+   Hebrew in these items comes in visual (left-to-right) order, so we compare labels with "hk()", which
+   gives just the Hebrew letters in normal reading order (no spaces, digits or punctuation). */
+function parseNewFormatSlip(pages){
+  const EN_MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+  const HEB = /[\u0590-\u05FF]/;
+  const hk = s => Array.from(String(s).replace(/[^\u05D0-\u05EA]/g,'')).reverse().join('');
+  const NUMTOK = /^-?(\d[\d,]*)?\.?\d+$/;
+  const toNum = s => parseFloat(String(s).replace(/,/g,''));
+  const r2 = n => Math.round(n*100)/100;
+  const near = (a,b,t)=>Math.abs(a-b)<=t;
+  /* readable Hebrew (for the odd line the guide doesn't know yet) */
+  const fixRtl = s => {
+    if(!HEB.test(s)) return s;
+    const runs = String(s).match(/[\u0590-\u05FF"'][\u0590-\u05FF"'.\-]*|[^\u0590-\u05FF"']+/g) || [];
+    return runs.reverse().map(r => HEB.test(r) ? Array.from(r).reverse().join('') : r).join('').replace(/\s+/g,' ').trim();
+  };
+
+  const pi = pages.findIndex(p => p.ops && p.ops.some(it => hk(it.s).indexOf('תלוששכרלחודש') !== -1) && p.ops.some(it => hk(it.s) === 'לתשלום'));
+  if(pi < 0) throw new Error("This doesn't look like one of your pay slips (couldn't find the pay summary).");
+  const D = pages[pi].ops.map(it => ({x:it.x, y:it.y, s:String(it.s).trim(), k:hk(it.s)})).filter(it => it.s);
+  const isNum = it => NUMTOK.test(it.s);
+
+  /* ---- month / year ---- */
+  let month = 0, year = 0;
+  const head = D.find(it => it.k.indexOf('תלוששכרלחודש') !== -1);
+  if(head){ const m = head.s.match(/(\d{1,2})\/(20\d\d)/); if(m){ month = parseInt(m[1],10); year = parseInt(m[2],10); } }
+  if(!month || month > 12) throw new Error("Couldn't work out which month this pay slip is for.");
+  const lastDay = new Date(year, month, 0).getDate();
+  const p2 = n => String(n).padStart(2,'0');
+  const period = {from:`01/${p2(month)}/${year}`, to:`${lastDay}/${p2(month)}/${year}`};
+
+  /* ---- label -> value pairs in the lower boxes (value sits to the LEFT of its label) ---- */
+  const pairs = [];
+  D.filter(isNum).forEach(v => {
+    const cands = D.filter(l => l.k && !isNum(l) && near(l.y, v.y, 3) && l.x > v.x + 8).sort((a,b)=>a.x-b.x);
+    if(cands.length) pairs.push({k:cands[0].k, lx:cands[0].x, v:toNum(v.s), y:v.y});
+  });
+  const getPair = (k, lo, hi) => pairs.find(p => p.k === k && (lo==null || p.lx >= lo) && (hi==null || p.lx < hi));
+  const pv = (k, lo, hi) => { const p = getPair(k, lo, hi); return p ? p.v : null; };
+
+  /* ---- table geometry ---- */
+  const tHead = D.find(it => it.k === 'תאורהתשלום');
+  const tTotal = D.find(it => it.k === 'סהכתשלומים');
+  if(!tHead || !tTotal) throw new Error("Couldn't find the pay table on this slip.");
+  const top = tHead.y + 4, bottom = tTotal.y - 4;
+
+  /* ---- earnings rows (code at the right edge, then name, hours, rate, amount) ---- */
+  const EARN = {
+    '001':{en:'Regular hours', sec:'Base pay'},
+    '007':{en:'Overtime (125%)', sec:'Overtime'},
+    '008':{en:'Overtime (150%)', sec:'Overtime'},
+    '088':{en:'Company vacation pay', sec:'Additions'},
+    '004':{en:'Travel reimbursement', sec:'Expense reimbursement'},
+    '024':{en:'Meals benefit', sec:'Additions', benefit:true}
+  };
+  const earnings = [];
+  let mealsValue = 0;
+  D.filter(it => /^\d{3}$/.test(it.s) && it.x > 520 && it.y > top && it.y < bottom).sort((a,b)=>a.y-b.y).forEach(c => {
+    const row = D.filter(it => near(it.y, c.y, 3) && it !== c);
+    const nameIt = row.filter(it => HEB.test(it.s) && it.x < c.x && it.x > 440).sort((a,b)=>b.x-a.x)[0];
+    const col = (lo, hi) => row.find(it => isNum(it) && it.x >= lo && it.x < hi);
+    const amtIt = col(150, 240), taxIt = col(240, 330), qtyIt = col(395, 450), rateIt = col(340, 395);
+    const info = EARN[c.s];
+    const he = nameIt ? fixRtl(nameIt.s) : '';
+    if(info && info.benefit){ if(taxIt) mealsValue += toNum(taxIt.s); return; }
+    if(!amtIt) return;
+    earnings.push({
+      code:c.s, he, name: info ? info.en : 'Other payment (code ' + c.s + ')', known: !!info,
+      section: info ? info.sec : 'Additions',
+      qty: qtyIt ? toNum(qtyIt.s) : null, rate: rateIt ? toNum(rateIt.s) : null, amt: toNum(amtIt.s)
+    });
+  });
+  if(!earnings.length) throw new Error("Couldn't find any pay lines on this slip.");
+
+  /* ---- totals row ---- */
+  const totRow = D.filter(it => near(it.y, tTotal.y, 3) && isNum(it));
+  const grossIt = totRow.find(it => it.x >= 150 && it.x < 240);
+  const mandIt = totRow.find(it => it.x < 100);
+  const gross = grossIt ? toNum(grossIt.s) : r2(earnings.reduce((a,e)=>a+e.amt,0));
+  const mandatory = mandIt ? toNum(mandIt.s) : 0;
+
+  /* ---- mandatory deductions (left box): name + amount (+ fund code) ---- */
+  const DED_NAMES = [
+    ['מסהכנסה','Income tax',''],
+    ['בלאומי','National Insurance',''],
+    ['מסבריאות','Health insurance',''],
+    ['מקפת','Pension \u2013 your contribution','Goes into your own pension fund, so it is saved for you rather than lost'],
+    ['השתלמות','Study fund \u2013 your contribution','Goes into your own study fund (keren hishtalmut), so it is saved for you']
+  ];
+  const deductions = [];
+  D.filter(it => HEB.test(it.s) && it.x > 80 && it.x < 160 && it.y > top && it.y < bottom).sort((a,b)=>a.y-b.y).forEach(l => {
+    const v = D.find(it => isNum(it) && it.x < 85 && near(it.y, l.y, 3));
+    if(!v) return;
+    const code = D.find(it => /^\d{3}$/.test(it.s) && it.x > 140 && it.x < 165 && near(it.y, l.y, 3));
+    const hit = DED_NAMES.find(d => l.k.indexOf(d[0]) !== -1);
+    deductions.push({code: code ? code.s : '', he: fixRtl(l.s), name: hit ? hit[1] : 'Deduction', note: hit ? hit[2] : '', known: !!hit, amt: toNum(v.s)});
+  });
+
+  /* ---- authority / optional deductions box (e.g. an advance) ---- */
+  let optional = 0; const optLines = [];
+  const optHdr = D.filter(it => it.k === 'נכוירשות' || it.k === 'נכויירשות' || it.k === 'ניכויירשות').sort((a,b)=>a.y-b.y);
+  if(optHdr.length >= 1){
+    const yFrom = optHdr[0].y + 4, yTo = optHdr.length > 1 ? optHdr[optHdr.length-1].y - 4 : yFrom + 120;
+    D.filter(it => HEB.test(it.s) && it.x > 80 && it.x < 165 && it.y > yFrom && it.y < yTo).sort((a,b)=>a.y-b.y).forEach(l => {
+      const v = D.find(it => isNum(it) && it.x < 85 && near(it.y, l.y, 3));
+      if(v){ const amt = toNum(v.s); optLines.push({he: fixRtl(l.s), k: l.k, amt}); optional += amt; }
+    });
+    const tot = optHdr.length > 1 ? D.find(it => isNum(it) && it.x < 85 && near(it.y, optHdr[optHdr.length-1].y, 3)) : null;
+    if(tot) optional = toNum(tot.s);
+  }
+  optional = r2(optional);
+
+  /* ---- net + amount to pay ---- */
+  const net = pv('שכרנטו');
+  const toPay = pv('לתשלום');
+  if(toPay == null) throw new Error("Couldn't read the amount to be paid from this pay slip.");
+  const netPay = net != null ? net : r2(gross - mandatory);
+
+  /* ---- worked time, balances, year-to-date, employer-paid extras ---- */
+  const daysWorked = pv('ימיעבודה'), hoursWorked = pv('שעותעבודה');
+  const rateRow = earnings.find(e => e.code === '001' && e.rate);
+  const hourlyRate = rateRow ? rateRow.rate : null;
+  const ytdGross = pv('שכרחייבמס', 300, 400);
+  const empPension = pv('גמלמעסיק'), empStudy = pv('קרהשמעסיק'), empSeverance = pv('לפיצלאחויבמס');
+  const empNI = pv('בלאומימעסיק');
+
+  /* leave accounts: vacation sits above the sick header (y), sick below it */
+  const hdrVac = D.find(it => it.k === 'חשבוןחופשה'), hdrSick = D.find(it => it.k === 'חשבוןמחלה'), hdrRec = D.find(it => it.k === 'חשבוןהבראה');
+  const acct = (yFrom, yTo, xLo, xHi) => {
+    const pick = k => { const p = pairs.find(q => q.k === k && q.y > yFrom && q.y < yTo && q.lx >= xLo && q.lx < xHi); return p ? p.v : 0; };
+    return {opening: pick('יתרהקודמת'), accrued: pick('צבירהחז'), used: pick('ניצולחז'), adjust: 0, closing: pick('יתרהחדשה')};
+  };
+  const leave = {};
+  if(hdrVac && hdrSick) leave.vacation = acct(hdrVac.y, hdrSick.y - 2, 200, 300);
+  if(hdrSick && hdrRec) leave.sick = acct(hdrSick.y, hdrRec.y - 20, 200, 300);
+
+  /* ---- the slip's own arithmetic must hold ---- */
+  const balanced = Math.abs(r2(gross - mandatory) - netPay) < 0.06 && Math.abs(r2(netPay - optional) - toPay) < 0.06 &&
+                   Math.abs(r2(deductions.reduce((a,d)=>a+d.amt,0)) - mandatory) < 0.06;
+
+  const adv = optional < 0 ? -optional : 0;
+  return {
+    id: `${year}-${p2(month)}`, year, month, label: `${EN_MONTHS[month-1]} ${year}`,
+    slipNo: '', period, format: 'v2',
+    bank: toPay, gross, grossCurrent: gross, differences: 0,
+    mandatory, netAfterMandatory: netPay, office: optional > 0 ? optional : 0, pensionEmp: 0,
+    advance: adv,
+    taxBenefit: r2(mealsValue),
+    totals: {base:0, additions:0, overtime:0, expenses:0, other:0},
+    earnings, deductions, backPay: [],
+    empContrib: {pension:0, severance:0},
+    empExtra: [
+      empPension!=null ? {name:'Employer pension / provident contribution', note:'Paid by your employer on top of your pay', amt:empPension, color:'var(--sand)'} : null,
+      empStudy!=null ? {name:'Employer study fund contribution', note:'Also paid by your employer on top', amt:empStudy, color:'var(--sage)'} : null,
+      empSeverance!=null ? {name:'Severance set aside (not taxed)', note:'Shown separately on your slip', amt:empSeverance, color:'var(--olive)'} : null
+    ].filter(Boolean),
+    leave, daysWorked, hoursWorked, hourlyRate, ytdGross, balanced
+  };
+}
+
 /* ===== Pay slip parser =====
    Input: pages = array of pages, each an array of text items {x, y, s}
           (x = left edge, y = distance from top of page, s = text).
    Output: a plain object with everything the guide needs, or throws an
            Error with a friendly message if this doesn't look like a slip. */
 function parsePaySlipPages(pages){
+  /* new-format slips (2026+) are read from the drawing instructions; old-format ones keep the original reader */
+  const hasOldFormat = pages.some(items=>items.some(it=>String(it.s).trim()==='סכום בבנק'));
+  if(!hasOldFormat && pages.some(p=>p.ops && p.ops.length)) return parseNewFormatSlip(pages);
   const HE_MONTHS = {'ינואר':1,'פברואר':2,'מרץ':3,'מרס':3,'אפריל':4,'מאי':5,'יוני':6,'יולי':7,'אוגוסט':8,'ספטמבר':9,'אוקטובר':10,'נובמבר':11,'דצמבר':12};
   const EN_MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
   const NUM_RE = /^-?[\d,]*\d\.\d+$/;
@@ -5581,31 +5746,35 @@ function parsePaySlipPages(pages){
 
   /* ---------------- the guide itself ---------------- */
   const SECTION_COLORS = {'Base pay':'var(--olive)','Additions':'var(--sage)','Overtime':'var(--coral)','Expense reimbursement':'var(--sand)','Back-pay':'var(--navy)'};
-  const DED_COLORS = {'Income tax':'var(--rust)','National Insurance':'var(--navy)','Health insurance':'var(--coral)'};
-  const UNIT_BY_CODE = {'100':'hrs','101':'hrs','102':'hrs','119':'day','129':'day','5':'day'};
+  const DED_COLORS = {'Income tax':'var(--rust)','National Insurance':'var(--navy)','Health insurance':'var(--coral)','Pension \u2013 your contribution':'var(--sand)','Study fund \u2013 your contribution':'var(--sage)'};
+  const UNIT_BY_CODE = {'100':'hrs','101':'hrs','102':'hrs','119':'day','129':'day','5':'day','001':'hrs','007':'hrs','008':'hrs','088':'hrs'};
 
   function buildGuideBody(s, fmt, layout){
     const gross = s.gross || 1;
     const pct = n => { const p = n/gross*100; return p >= 0.05 ? p.toFixed(p>=10?0:1)+'%' : ''; };
-    const taken = Math.round((s.gross - s.bank)*100)/100;
+    const adv = s.advance || 0;                                   // advance paid on top of net pay (new slips)
+    const netPart = Math.round((s.bank - adv)*100)/100;           // what is left of gross after deductions
+    const taken = Math.round((s.gross - netPart)*100)/100;
 
     /* --- deductions list (everything between gross and take-home) --- */
     const dedRows = [];
     let foundMand = 0;
-    s.deductions.forEach(d=>{ if(d.amt>0){ dedRows.push({name:d.name, sub:(d.known?'':d.he), amt:d.amt, color:DED_COLORS[d.name]||'#6E6A63'}); foundMand += d.amt; } });
+    s.deductions.forEach(d=>{ if(d.amt>0){ dedRows.push({name:d.name, sub:(d.note || (d.known?'':d.he)), amt:d.amt, color:DED_COLORS[d.name]||'#6E6A63'}); foundMand += d.amt; } });
     const restMand = Math.round((s.mandatory - foundMand)*100)/100;
     if(restMand > 0.01) dedRows.push({name:'Other mandatory deductions', sub:'', amt:restMand, color:'#6E6A63'});
     if(s.pensionEmp > 0) dedRows.push({name:'Pension \u2013 your contribution', sub:'Goes into your own pension fund, so it is saved for you rather than lost', amt:s.pensionEmp, color:'var(--sand)'});
     if(s.office > 0) dedRows.push({name:'Other deductions from your employer', sub:'', amt:s.office, color:'#6E6A63'});
 
-    const barSegs = [{amt:s.bank, color:'var(--olive)'}].concat(dedRows.map(r=>({amt:r.amt,color:r.color})));
+    const barSegs = [{amt:netPart, color:'var(--olive)'}].concat(dedRows.map(r=>({amt:r.amt,color:r.color})));
     const bar = '<div class="sal-bar">' + barSegs.map(b=>`<i style="width:${Math.max(b.amt/gross*100,0).toFixed(2)}%;background:${b.color}"></i>`).join('') + '</div>';
 
     const cardA = `<div class="sal-card"><h3>From gross to your bank</h3>
       <p class="sal-sub">Where each shekel of your gross pay ended up.</p>${bar}
       <div class="sal-row first"><span class="sal-dot" style="background:var(--ink)"></span><span class="sal-name">Gross pay<small>Everything you earned, before deductions</small></span><span class="sal-amt">${fmt(s.gross)}</span><span class="sal-pct"></span></div>
       ${dedRows.map(r=>`<div class="sal-row"><span class="sal-dot" style="background:${r.color}"></span><span class="sal-name">${esc(r.name)}${r.sub?`<small>${esc(r.sub)}</small>`:''}</span><span class="sal-amt neg">\u2212${fmt(r.amt)}</span><span class="sal-pct">${pct(r.amt)}</span></div>`).join('')}
-      <div class="sal-row total"><span class="sal-dot" style="background:var(--olive)"></span><span class="sal-name">Take-home (in your bank)</span><span class="sal-amt">${fmt(s.bank)}</span><span class="sal-pct">${pct(s.bank)}</span></div></div>`;
+      ${adv>0?`<div class="sal-row"><span class="sal-dot" style="background:var(--olive)"></span><span class="sal-name">Take-home before the advance<small>What is left after all deductions</small></span><span class="sal-amt">${fmt(netPart)}</span><span class="sal-pct">${pct(netPart)}</span></div>
+      <div class="sal-row"><span class="sal-dot" style="background:var(--navy)"></span><span class="sal-name">Advance paid to you<small>An advance on your pay (\u05DE\u05E7\u05D3\u05DE\u05D4), added to your payment. Advances are normally settled in a later paycheck.</small></span><span class="sal-amt">+${fmt(adv)}</span><span class="sal-pct"></span></div>`:''}
+      <div class="sal-row total"><span class="sal-dot" style="background:var(--olive)"></span><span class="sal-name">${adv>0?'Paid into your bank':'Take-home (in your bank)'}</span><span class="sal-amt">${fmt(s.bank)}</span><span class="sal-pct">${adv>0?'':pct(s.bank)}</span></div></div>`;
 
     /* --- what you were paid for --- */
     const order = ['Base pay','Additions','Overtime','Expense reimbursement'];
@@ -5648,6 +5817,8 @@ function parsePaySlipPages(pages){
     const extra = [];
     if(s.empContrib && s.empContrib.pension>0) extra.push(['Employer pension contribution', 'Your employer pays this on top, it is not taken from you', s.empContrib.pension, 'var(--sand)']);
     if(s.empContrib && s.empContrib.severance>0) extra.push(['Employer severance fund', 'Also paid by your employer on top', s.empContrib.severance, 'var(--sage)']);
+    (s.empExtra||[]).forEach(r=>extra.push([r.name, r.note, r.amt, r.color]));
+    if(s.taxBenefit>0) extra.push(['Meals benefit (taxable value)', 'Not paid to you in cash, but counted as taxable income', s.taxBenefit, 'var(--coral)']);
     if(s.ytdGross!=null) extra.push(['Taxable earnings this year so far', 'Running total of your gross pay for the tax year', s.ytdGross, 'var(--navy)']);
     const cardD = extra.length ? `<div class="sal-card"><h3>Beyond this paycheck</h3><p class="sal-sub">Money that is working for you outside your bank balance.</p>${extra.map((r,i)=>`<div class="sal-row${i===0?' first':''}"><span class="sal-dot" style="background:${r[3]}"></span><span class="sal-name">${esc(r[0])}<small>${esc(r[1])}</small></span><span class="sal-amt">${fmt(r[2])}</span></div>`).join('')}</div>` : '';
 
@@ -5663,7 +5834,7 @@ function parsePaySlipPages(pages){
     const cardE = notes.length ? `<div class="sal-card"><h3>Good to know</h3><div style="height:10px"></div>${notes.join('')}</div>` : '';
 
     const stats = `<div class="sal-stats">
-      <div class="sal-stat olive"><div class="k">Take-home</div><div class="v num">${fmt(s.bank)}</div><div class="s">Lands in your bank</div></div>
+      <div class="sal-stat olive"><div class="k">Take-home</div><div class="v num">${fmt(s.bank)}</div><div class="s">${adv>0?'Includes a '+fmt(adv)+' advance':'Lands in your bank'}</div></div>
       <div class="sal-stat navy"><div class="k">Gross pay</div><div class="v num">${fmt(s.gross)}</div><div class="s">Before any deductions</div></div>
       <div class="sal-stat coral"><div class="k">Taken off</div><div class="v num">${fmt(taken)}</div><div class="s">${(taken/gross*100).toFixed(1)}% of gross</div></div></div>`;
 
@@ -5726,17 +5897,57 @@ function parsePaySlipPages(pages){
       document.head.appendChild(sc);
     });
   }
+  /* Your workplace's slips are password protected; this is the usual password. */
+  const SLIP_PASSWORD = '3494';
+
+  /* Reads positioned text straight from pdf.js's drawing instructions. The new slips need this because
+     pdf.js's normal text reader silently skips some of their numbers (net pay, deduction amounts...). */
+  function extractItemsFromOps(ol, OPS, pageH){
+    const mul=(m,n)=>[m[0]*n[0]+m[1]*n[2], m[0]*n[1]+m[1]*n[3], m[2]*n[0]+m[3]*n[2], m[2]*n[1]+m[3]*n[3], m[4]*n[0]+m[5]*n[2]+n[4], m[4]*n[1]+m[5]*n[3]+n[5]];
+    let ctm=[1,0,0,1,0,0]; const stack=[];
+    let tm=[1,0,0,1,0,0], tlm=[1,0,0,1,0,0], lead=0;
+    const out=[];
+    ol.fnArray.forEach((fn,i)=>{
+      const a=ol.argsArray[i];
+      switch(fn){
+        case OPS.save: stack.push({ctm:ctm.slice(), lead}); break;
+        case OPS.restore: { const st=stack.pop(); if(st){ ctm=st.ctm; lead=st.lead; } } break;
+        case OPS.transform: ctm = mul(a, ctm); break;
+        case OPS.beginText: tm=[1,0,0,1,0,0]; tlm=[1,0,0,1,0,0]; break;
+        case OPS.setLeading: lead=a[0]; break;
+        case OPS.moveText: tlm = mul([1,0,0,1,a[0],a[1]], tlm); tm=tlm.slice(); break;
+        case OPS.setLeadingMoveText: lead=-a[1]; tlm = mul([1,0,0,1,a[0],a[1]], tlm); tm=tlm.slice(); break;
+        case OPS.nextLine: tlm = mul([1,0,0,1,0,-lead], tlm); tm=tlm.slice(); break;
+        case OPS.setTextMatrix: tlm=a.slice(); tm=a.slice(); break;
+        case OPS.showText: case OPS.showSpacedText: {
+          let s='';
+          (a[0]||[]).forEach(g=>{ if(g && typeof g==='object' && g.unicode!==undefined) s += g.unicode; });
+          if(s.trim()){ const t = mul(tm, ctm); out.push({x:t[4], y:pageH - t[5], s:s}); }
+        } break;
+      }
+    });
+    return out;
+  }
+
   async function readPdfPages(file){
     await loadScriptOnce(PDFJS_SRC);
     window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER;
     const buf = await file.arrayBuffer();
-    const pdf = await window.pdfjsLib.getDocument({data:new Uint8Array(buf)}).promise;
+    let pdf;
+    try{
+      pdf = await window.pdfjsLib.getDocument({data:new Uint8Array(buf), password:SLIP_PASSWORD}).promise;
+    }catch(err){
+      if(err && err.name === 'PasswordException') throw new Error("Couldn't unlock this PDF with the usual password. If your workplace changed it, tell me and I'll update it.");
+      throw err;
+    }
     const pages = [];
     for(let p=1; p<=pdf.numPages; p++){
       const page = await pdf.getPage(p);
       const vp = page.getViewport({scale:1});
       const tc = await page.getTextContent();
-      pages.push(tc.items.filter(i=>i.str && i.str.trim()).map(i=>({x:i.transform[4], y:vp.height - i.transform[5], s:i.str})));
+      const items = tc.items.filter(i=>i.str && i.str.trim()).map(i=>({x:i.transform[4], y:vp.height - i.transform[5], s:i.str}));
+      try{ items.ops = extractItemsFromOps(await page.getOperatorList(), window.pdfjsLib.OPS, vp.height); }catch(e){ items.ops = []; }
+      pages.push(items);
     }
     return pages;
   }
