@@ -1553,6 +1553,11 @@ const rolloverPad2 = n => String(n).padStart(2,'0');
    was turned on and resumes normal saving. */
 let TEST_MODE = false;
 let TEST_FAKE_DATE = null;
+/* Stale-cache protection: false while the app is showing only the local
+   (possibly out-of-date) Firestore cache. The month rollover is not allowed
+   to run, and therefore cannot generate a "newest" save, until the
+   server-confirmed copy of the data has been loaded. */
+let serverConfirmed = false;
 function getNow(){
   return (TEST_MODE && TEST_FAKE_DATE) ? new Date(TEST_FAKE_DATE.getTime()) : new Date();
 }
@@ -1672,6 +1677,7 @@ function loadAppState(){
         const mainSeed = {...seed};
         if(splitStorage){ delete mainSeed.sheetData; delete mainSeed.salarySlips; }
         cloudDocRef.set(mainSeed).catch(reject);
+        serverConfirmed = true;
         resolved = true;
         resolve(seed);
         unsubscribe();
@@ -1680,7 +1686,7 @@ function loadAppState(){
       if(!resolved){
         resolved = true;
         // Already the real (non-cached) copy - no follow-up needed.
-        if(!snap.metadata.fromCache) unsubscribe();
+        if(!snap.metadata.fromCache){ serverConfirmed = true; unsubscribe(); }
         firstLoad = loadParts(snap.data(), false).then((parts)=>{ resolve(snapshotToState(snap, parts)); }).catch(reject);
         return;
       }
@@ -1699,7 +1705,17 @@ function loadAppState(){
 
 /* Applies a freshly-loaded state (from the server-confirmed catch-up above,
    or from a manual pull-to-refresh) to the live app and re-renders. */
+function catchUpRollover(){
+  if(runRollover()){
+    rebuildYearly();
+    if(typeof refreshCategoryOptions === 'function') refreshCategoryOptions();
+    renderEverything();
+  }
+}
 function applyRemoteState(state){
+  // First server-confirmed data: from here on the rollover is allowed to run.
+  const firstConfirm = !serverConfirmed;
+  serverConfirmed = true;
   // Hierarchy guard: this is what actually stops "delete previous
   // additions" from happening. Two ways stale data could otherwise land
   // here - (a) a delayed server catch-up or a pull-to-refresh returns an
@@ -1712,10 +1728,15 @@ function applyRemoteState(state){
   // outdated copy. If there's no unsaved work but `state` is simply older
   // than the newest save this device already knows about, just ignore it.
   if(saveAppStateTimer !== null || saveDirty){
+    // The flushed save is version-checked against the server (see
+    // guardedWrite), so if this device was built on stale data it is
+    // rejected and the server copy is reloaded instead of overwritten.
     flushSaveAppState();
+    if(firstConfirm) catchUpRollover();
     return;
   }
   if((state.savedAt || 0) < lastSavedAt){
+    if(firstConfirm) catchUpRollover();
     return;
   }
   lastSavedAt = state.savedAt || lastSavedAt;
@@ -1759,6 +1780,47 @@ let archiveWrittenJson = null; // JSON of the archive as last successfully writt
 let slipsWrittenJson = null;   // same, for the salary slips
 let saveDirty = false; // true whenever there's a change not yet written to Firestore
 
+/* Version-checked write. Inside a transaction it reads the main document and
+   refuses to write if the server already holds a save newer than the one this
+   device built its data on (prevSavedAt) - that means another device saved in
+   the meantime, and writing would overwrite its work. Offline, transactions
+   cannot run, so it falls back to a normal queued batch write. */
+async function guardedWrite(prevSavedAt, ops){
+  const apply = (w)=> ops.forEach(o=> o.merge ? w.set(o.ref, o.data, {merge:true}) : w.set(o.ref, o.data));
+  try{
+    await db.runTransaction(async (tx)=>{
+      const cur = await tx.get(cloudDocRef);
+      const serverSavedAt = cur.exists ? ((cur.data() || {}).savedAt || 0) : 0;
+      if(serverSavedAt > prevSavedAt){
+        const e = new Error('Server holds a newer save than this device was built on');
+        e.code = 'stale-write';
+        throw e;
+      }
+      apply(tx);
+    });
+  }catch(err){
+    if(err && err.code === 'unavailable'){
+      const b = db.batch(); apply(b); return b.commit();
+    }
+    throw err;
+  }
+}
+
+/* A save was rejected because newer data exists on the server. Nothing was
+   written. Drop the pending local change and reload the server copy. */
+function handleStaleWrite(prevSavedAt){
+  console.error('Save blocked: newer data exists on the server (another device saved first). Reloading it.');
+  lastSavedAt = prevSavedAt;
+  saveDirty = false;
+  clearTimeout(saveAppStateTimer);
+  saveAppStateTimer = null;
+  updateSaveIndicator('error');
+  alert('Newer data from another device (or an earlier session) was found.\n\n' +
+    'Your most recent change was NOT saved, so that the newer data is not overwritten. ' +
+    'The latest saved data is being loaded now - please re-enter that change if it is missing.');
+  refreshFromCloud().catch((e)=> console.warn('Reload after blocked save failed:', e));
+}
+
 /* Does the actual write. Stamps the payload with savedAt so this becomes
    the newest known save (see the hierarchy guard in applyRemoteState()
    above) - that's what guarantees the last save is always treated as the
@@ -1778,7 +1840,8 @@ function performSave(){
   }
   allowArchiveShrink = false;
   saveDirty = false;
-  const savedAt = Date.now();
+  const prevSavedAt = lastSavedAt;                  // version this save is built on
+  const savedAt = Math.max(Date.now(), prevSavedAt + 1); // always strictly newer, even with clock skew
   lastSavedAt = savedAt;
   /* The archive (every past month + its transactions) is by far the biggest
      part of the document, and most saves only touch the live month. So only
@@ -1796,12 +1859,15 @@ function performSave(){
   if(!splitStorage){
     // Legacy single-document mode (also the fallback if rules block parts).
     if(archiveChanged) payload.sheetData = sheetData; else delete payload.sheetData;
-    cloudDocRef.set(payload, {merge:true})
+    guardedWrite(prevSavedAt, [{ref: cloudDocRef, data: payload, merge: true}])
       .then(()=>{
         if(archiveChanged){ knownArchiveIds = new Set(sentIds); archiveWrittenJson = archiveJson; }
         updateSaveIndicator('saved');
       })
-      .catch((err)=>{ updateSaveIndicator('error'); showCloudError(err); });
+      .catch((err)=>{
+        if(err && err.code === 'stale-write'){ handleStaleWrite(prevSavedAt); return; }
+        updateSaveIndicator('error'); showCloudError(err);
+      });
     return;
   }
 
@@ -1814,13 +1880,12 @@ function performSave(){
   if(archiveChanged || slipsChanged){
     // One atomic batch, so e.g. a month rollover can never land in the main
     // doc without its archive entry (or vice versa).
-    const b = db.batch();
-    b.set(cloudDocRef, payload, {merge:true});
-    if(archiveChanged) b.set(partsCol.doc('archive'), { sheetData, savedAt });
-    if(slipsChanged) b.set(partsCol.doc('salarySlips'), { salarySlips: appState.salarySlips || [], savedAt });
-    write = b.commit();
+    const ops = [{ref: cloudDocRef, data: payload, merge: true}];
+    if(archiveChanged) ops.push({ref: partsCol.doc('archive'), data: { sheetData, savedAt }});
+    if(slipsChanged) ops.push({ref: partsCol.doc('salarySlips'), data: { salarySlips: appState.salarySlips || [], savedAt }});
+    write = guardedWrite(prevSavedAt, ops);
   } else {
-    write = cloudDocRef.set(payload, {merge:true});
+    write = guardedWrite(prevSavedAt, [{ref: cloudDocRef, data: payload, merge: true}]);
   }
   console.debug('[save]', { mainKB: +(JSON.stringify(payload).length/1024).toFixed(1), archiveChanged, slipsChanged });
   write
@@ -1831,6 +1896,7 @@ function performSave(){
       updateSaveIndicator('saved');
     })
     .catch((err)=>{
+      if(err && err.code === 'stale-write'){ handleStaleWrite(prevSavedAt); return; }
       if(err && err.code === 'permission-denied' && (archiveChanged || slipsChanged)){
         // Rules don't cover the parts docs: nothing was written (batch is
         // atomic). Fall back to single-document mode and retry right away.
@@ -2064,6 +2130,7 @@ function categoriesFromTx(txList){
 /* Was a one-shot IIFE; now a named function so test mode can re-run it
    against a simulated date without a page reload. */
 function runRollover(){
+  if(!serverConfirmed && !TEST_MODE) return false; // never roll over from stale cache
   const now = getNow();
   const realPeriod = { year: now.getFullYear(), month: now.getMonth()+1 };
   if(periodKey(appState.period) < periodKey(realPeriod)){
