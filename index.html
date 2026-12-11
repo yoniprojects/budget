@@ -3214,13 +3214,48 @@ let refreshCategoryOptions;
     let cat = ''; try{ cat = localStorage.getItem(NC_KEY_CAT)||''; }catch(e){}
     if(!names.includes(cat)) cat = names.includes('Apartment') ? 'Apartment' : (names.includes('Other') ? 'Other' : names[0]);
     catSelect.value = cat;
-    document.getElementById('add-item-desc').value = p.desc;
+    const descEl = document.getElementById('add-item-desc');
+    descEl.value = p.desc;
     amtField.value = p.amt;
     dateInput.value = p.date || todayISO();
     document.getElementById('add-item-title').textContent = 'Add from Not Casa?';
     document.getElementById('add-item-save').textContent = 'Yes, add it';
     overlay.classList.add('open');
+    ncAutoTranslate(p, descEl);
   };
+
+  /* ---- Hebrew -> English title (free, no API key) ----
+     Fills in the Hebrew title right away, then swaps in the English one when
+     it arrives. If you've already typed in the box, your edit is left alone. */
+  const HEB = /[\u0590-\u05FF]/;
+  async function translateHeToEn(text){
+    // 1) MyMemory (free, no key)
+    try{
+      const r = await fetch('https://api.mymemory.translated.net/get?langpair=he|en&q=' + encodeURIComponent(text));
+      const j = await r.json();
+      const t = j && j.responseData && j.responseData.translatedText;
+      if(t && j.responseStatus == 200 && !/MYMEMORY WARNING|INVALID/i.test(t) && !HEB.test(t)) return t;
+    }catch(e){}
+    // 2) fallback: Google's public web endpoint (unofficial, may change)
+    try{
+      const r = await fetch('https://translate.googleapis.com/translate_a/single?client=gtx&sl=iw&tl=en&dt=t&q=' + encodeURIComponent(text));
+      const j = await r.json();
+      const t = (j[0]||[]).map(x=>x[0]).join('');
+      if(t && !HEB.test(t)) return t;
+    }catch(e){}
+    return null;
+  }
+  async function ncAutoTranslate(p, el){
+    if(!HEB.test(p.desc)) return;
+    const original = p.desc, oldPlaceholder = el.placeholder;
+    el.placeholder = 'Translating…';
+    const en = await translateHeToEn(original);
+    el.placeholder = oldPlaceholder;
+    if(!en || ncPending !== p || el.value !== original) return;   // closed, or you edited it
+    const clean = en.replace(/&#39;/g,"'").replace(/&quot;/g,'"').replace(/&amp;/g,'&').trim().slice(0,120);
+    el.value = clean;
+    p.desc = clean;
+  }
   // runs just before the normal save handler (registered in capture phase)
   document.getElementById('add-item-save').addEventListener('click', ()=>{
     if(!ncPending) return;
