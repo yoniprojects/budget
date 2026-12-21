@@ -1068,6 +1068,21 @@
     </div>
 
     <div class="card glass">
+      <h3 style="margin-top:0">My translations (Not Casa)</h3>
+      <p class="pie-card-sub">Words you add here are translated by your list first when an expense arrives from Not Casa. Anything not on your list is still translated automatically. Matching works inside words too, so "סופר" also catches "בסופר".</p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+        <label class="modal-field" style="margin:0;flex:1 1 160px">Hebrew
+          <input type="text" id="gl-he" dir="auto" placeholder="e.g. שופרסל" autocomplete="off">
+        </label>
+        <label class="modal-field" style="margin:0;flex:1 1 160px">English
+          <input type="text" id="gl-en" placeholder="e.g. Shufersal" autocomplete="off">
+        </label>
+        <button type="button" class="add-btn" id="gl-add">Add</button>
+      </div>
+      <div id="gl-list" style="margin-top:12px"></div>
+    </div>
+
+    <div class="card glass">
       <h3 style="margin-top:0">Backup your data</h3>
       <p class="pie-card-sub">Export everything (transactions, categories, budgets, yearly archive, and your preferences) to a file, or restore from a previously exported file.</p>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
@@ -3253,6 +3268,81 @@ let refreshCategoryOptions;
     }catch(e){ errs.push('mymemory: ' + e.message); }
     return {error: errs.join(' | ')};
   }
+  /* ---- My translations: your own Hebrew -> English words ----
+     Checked before the automatic translator. Words not on your list are
+     still sent to Google/MyMemory, piece by piece, and stitched back in. */
+  const GL_KEY = 'ncGlossary';
+  function glLoad(){
+    try{
+      const a = JSON.parse(localStorage.getItem(GL_KEY)||'[]');
+      return Array.isArray(a) ? a.filter(e=>e && typeof e.he==='string' && typeof e.en==='string' && e.he.trim()) : [];
+    }catch(e){ return []; }
+  }
+  function glSave(a){ try{ localStorage.setItem(GL_KEY, JSON.stringify(a)); }catch(e){} }
+  window.ncGlossaryGet = glLoad;
+  window.ncGlossarySet = function(a){ glSave(Array.isArray(a)?a:[]); glRender(); };
+
+  async function translateWithGlossary(text){
+    const gl = glLoad().sort((a,b)=>b.he.length - a.he.length);   // longest match wins
+    // split into [{g:'English'}] (your words) and [{raw:'text'}] (everything else)
+    const parts = []; let buf = '', used = 0, i = 0;
+    while(i < text.length){
+      const hit = gl.find(e=>text.startsWith(e.he, i));
+      if(hit){
+        if(buf){ parts.push({raw:buf}); buf=''; }
+        parts.push({g:hit.en}); used++; i += hit.he.length;
+      }else{ buf += text[i]; i++; }
+    }
+    if(buf) parts.push({raw:buf});
+    if(!used) return translateHeToEn(text);                      // nothing of yours matched
+    // translate only the leftover Hebrew pieces (a lone leftover letter is a prefix like ה/ב/ל: dropped)
+    let failed = 0, ok = 0;
+    await Promise.all(parts.map(async part=>{
+      if(part.raw === undefined) return;
+      const t = part.raw.trim();
+      if(!HEB.test(t)){ return; }
+      if(/^[\u0590-\u05FF]$/.test(t)){ part.out = ''; return; }
+      const r = await translateHeToEn(t);
+      if(r.error){ failed++; part.out = t; } else { ok++; part.out = r.text; }
+    }));
+    const out = parts.map(part=> part.g !== undefined ? part.g : (part.out !== undefined ? part.out : part.raw))
+                     .join(' ').replace(/\s+/g,' ').replace(/\s+([,.;:!?])/g,'$1').trim();
+    return {text: out, used, partial: failed > 0};
+  }
+
+  function glRender(){
+    const box = document.getElementById('gl-list'); if(!box) return;
+    const gl = glLoad();
+    box.textContent = '';
+    if(!gl.length){
+      const d = document.createElement('div'); d.className = 'pie-card-sub'; d.textContent = 'No words yet.'; box.appendChild(d); return;
+    }
+    gl.forEach((e,idx)=>{
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;align-items:center;gap:10px;padding:6px 0;border-top:1px solid rgba(128,128,128,.2)';
+      const he = document.createElement('span'); he.dir = 'auto'; he.textContent = e.he; he.style.cssText = 'flex:1 1 0;min-width:0;overflow-wrap:anywhere';
+      const arrow = document.createElement('span'); arrow.textContent = '\u2192'; arrow.style.opacity = '.6';
+      const en = document.createElement('span'); en.textContent = e.en; en.style.cssText = 'flex:1 1 0;min-width:0;overflow-wrap:anywhere';
+      const del = document.createElement('button'); del.type = 'button'; del.className = 'add-btn add-btn-outline'; del.textContent = 'Remove';
+      del.addEventListener('click', ()=>{ const a = glLoad(); a.splice(idx,1); glSave(a); glRender(); });
+      row.append(he, arrow, en, del); box.appendChild(row);
+    });
+  }
+  (function(){
+    const heIn = document.getElementById('gl-he'), enIn = document.getElementById('gl-en'), addBtn = document.getElementById('gl-add');
+    if(!heIn || !enIn || !addBtn) return;
+    function add(){
+      const he = heIn.value.trim(), en = enIn.value.trim();
+      if(!he || !en) return;
+      const a = glLoad().filter(e=>e.he !== he);
+      a.push({he, en}); glSave(a);
+      heIn.value = ''; enIn.value = ''; glRender(); heIn.focus();
+    }
+    addBtn.addEventListener('click', add);
+    [heIn,enIn].forEach(el=>el.addEventListener('keydown', ev=>{ if(ev.key==='Enter'){ ev.preventDefault(); add(); } }));
+    glRender();
+  })();
+
   async function ncAutoTranslate(p, el){
     let st = document.getElementById('nc-tr-status');
     if(!st){
@@ -3264,13 +3354,13 @@ let refreshCategoryOptions;
     if(!HEB.test(p.desc)) return;
     const original = p.desc;
     st.textContent = 'Translating to English…';
-    const res = await translateHeToEn(original);
+    const res = await translateWithGlossary(original);
     if(ncPending !== p){ st.textContent = ''; return; }          // box was closed
     if(res.error){ console.warn('Translate failed:', res.error); st.textContent = 'Couldn’t translate (' + res.error.slice(0,90) + ')'; return; }
     if(el.value !== original){ st.textContent = ''; return; }     // you edited it already
     const clean = res.text.replace(/&#39;/g,"'").replace(/&quot;/g,'"').replace(/&amp;/g,'&').trim().slice(0,120);
     el.value = clean; p.desc = clean;
-    st.textContent = 'Translated from Hebrew: ' + original;
+    st.textContent = 'Translated from Hebrew: ' + original + (res.used ? '  (used ' + res.used + ' of your word' + (res.used>1?'s':'') + ')' : '') + (res.partial ? '  \u2014 part couldn\u2019t be translated' : '');
   }
 
   // runs just before the normal save handler (registered in capture phase)
@@ -4348,6 +4438,7 @@ function buildBackupPayload(){
     exportedAt: new Date().toISOString(),
     appState: { ...appState, sheetData },
     hiddenCategories: [...hiddenCategories],
+    ncGlossary: (window.ncGlossaryGet ? window.ncGlossaryGet() : []),
     theme: document.body.getAttribute('data-theme')
   };
 }
@@ -4409,6 +4500,7 @@ backupImportInput.addEventListener('change', ()=>{
       hiddenCategories = new Set(data.hiddenCategories||[]);
       saveHiddenCategories(hiddenCategories);
 
+      if(Array.isArray(data.ncGlossary) && window.ncGlossarySet) window.ncGlossarySet(data.ncGlossary);
       if(data.theme) applyTheme(data.theme);
 
       if(typeof refreshCategoryOptions === 'function') refreshCategoryOptions();
